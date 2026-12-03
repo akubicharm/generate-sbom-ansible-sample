@@ -1,0 +1,79 @@
+---
+- name: Generate SBOM with Syft and upload to Red Hat Trusted Profile Analyzer
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Check if Syft is already installed
+      ansible.builtin.command: "{{ syft_install_dir }}/syft version"
+      register: syft_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install Syft binary if missing or version differs
+      when: syft_check.rc != 0 or (syft_version not in syft_check.stdout)
+      block:
+        - name: Download Syft archive
+          ansible.builtin.get_url:
+            url: "https://github.com/anchore/syft/releases/download/v{{ syft_version }}/syft_{{ syft_version }}_linux_amd64.tar.gz"
+            dest: "/tmp/syft_{{ syft_version }}.tar.gz"
+            mode: "0644"
+
+        - name: Extract Syft binary to {{ syft_install_dir }}
+          ansible.builtin.unarchive:
+            src: "/tmp/syft_{{ syft_version }}.tar.gz"
+            dest: "{{ syft_install_dir }}"
+            include:
+              - syft
+            remote_src: true
+            mode: "0755"
+
+        - name: Remove downloaded Syft archive
+          ansible.builtin.file:
+            path: "/tmp/syft_{{ syft_version }}.tar.gz"
+            state: absent
+
+    - name: Generate SBOM using Syft
+      ansible.builtin.command: >
+        {{ syft_install_dir }}/syft scan {{ sbom_scan_target }}
+        -o {{ sbom_format }}={{ sbom_output_path }}
+        --source-name {{ inventory_hostname }}
+      changed_when: true
+
+    - name: Obtain OAuth2 Access Token from Keycloak / RH-SSO
+      ansible.builtin.uri:
+        url: "{{ rhtpa_oidc_token_url }}"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          grant_type: "client_credentials"
+          client_id: "{{ rhtpa_client_id }}"
+          client_secret: "{{ rhtpa_client_secret }}"
+        validate_certs: "{{ rhtpa_validate_certs }}"
+        status_code: 200
+      register: oidc_response
+      no_log: true # シークレットとトークンのログ出力を抑止
+
+    - name: Upload SBOM to Red Hat Trusted Profile Analyzer
+      ansible.builtin.uri:
+        url: "{{ rhtpa_api_url }}/api/v3/sbom"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ oidc_response.json.access_token }}"
+          Content-Type: "application/octet-stream"
+          Accept: "application/json"
+        src: "{{ sbom_output_path }}"
+        remote_src: true
+        validate_certs: "{{ rhtpa_validate_certs }}"
+        status_code: [200, 201]
+      register: upload_result
+
+    - name: Display upload response summary
+      ansible.builtin.debug:
+        msg: "Successfully uploaded SBOM for {{ inventory_hostname }}. Response ID: {{ upload_result.json.id | default('N/A') }}"
+
+    - name: Clean up temporary SBOM file
+      ansible.builtin.file:
+        path: "{{ sbom_output_path }}"
+        state: absent
